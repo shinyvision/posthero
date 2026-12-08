@@ -250,3 +250,103 @@ func TestEnvironments(t *testing.T) {
 		t.Error("env set without a value worked")
 	}
 }
+
+func TestMove(t *testing.T) {
+	_, e, out := shop(t)
+	list := func(path string) string {
+		t.Helper()
+		out.Reset()
+		if err := cmd(t, e, "", "ls", path); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			names = append(names, strings.Split(line, "\t")[0])
+		}
+		return strings.Join(names, ", ")
+	}
+	for _, name := range []string{"List orders", "Delete order"} {
+		if err := cmd(t, e, "GET {{baseUrl}}/orders\n", "add", "Shop/Orders/"+name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	if err := cmd(t, e, "", "mv", "Shop/Orders/Get order", "Shop/Orders", "--after", "Delete order"); err != nil || !strings.HasPrefix(out.String(), "moved Get order to Shop/Orders\t") {
+		t.Fatalf("mv to the end, after a request: %v, %q", err, out)
+	}
+	if got := list("Shop/Orders"); got != "GET List orders, GET Delete order, GET Get order" {
+		t.Errorf("after --after: %s", got)
+	}
+	if err := cmd(t, e, "", "mv", "--before", "List orders", "Shop/Orders/Get order", "Shop/Orders"); err != nil {
+		t.Fatalf("mv --before: %v", err)
+	}
+	if got := list("Shop/Orders"); got != "GET Get order, GET List orders, GET Delete order" {
+		t.Errorf("after --before: %s", got)
+	}
+	if err := cmd(t, e, "", "mv", "Shop/Orders/Delete order", `Shop/a\/b`); err != nil {
+		t.Fatalf("mv into another folder: %v", err)
+	}
+	if got := list(`Shop/a\/b`); got != "GET Delete order" {
+		t.Errorf("a/b after mv: %s", got)
+	}
+	if err := cmd(t, e, "", "mv", `Shop/a\/b`, "Shop/Orders"); err != nil {
+		t.Fatalf("mv a folder into a folder: %v", err)
+	}
+	if got := list("Shop/Orders"); got != "a/b/,   GET Delete order, GET Get order, GET List orders" {
+		t.Errorf("Orders after moving a folder in: %s", got)
+	}
+	if err := cmd(t, e, "", "mv", `Shop/Orders/a\/b`, "Shop"); err != nil {
+		t.Fatalf("mv a folder to the collection's top: %v", err)
+	}
+
+	for _, bad := range []struct {
+		why, want string
+		args      []string
+	}{
+		{"into itself", "inside itself", []string{"mv", "Shop/Orders", "Shop/Orders"}},
+		{"onto a request", "not a folder", []string{"mv", "Shop/Orders/Get order", "Shop/Orders/List orders"}},
+		{"next to a folder", "same kind", []string{"mv", "Shop/Orders/Get order", "Shop", "--after", "Orders"}},
+		{"next to itself", "next to itself", []string{"mv", "Shop/Orders/Get order", "Shop/Orders", "--before", "Get order"}},
+		{"before and after", "not both", []string{"mv", "Shop/Orders/Get order", "Shop/Orders", "--before", "List orders", "--after", "List orders"}},
+		{"a collection", "collection", []string{"mv", "Shop", "Shop/Orders"}},
+		{"since an older time", "changed in Postman", []string{"mv", "--since", "2000-01-01T00:00:00Z", "Shop/Orders/Get order", `Shop/a\/b`}},
+	} {
+		if err := cmd(t, e, "", bad.args...); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("mv %s: %v", bad.why, err)
+		}
+	}
+	if err := cmd(t, e, "GET {{baseUrl}}/orders\n", "add", `Shop/a\/b/Get order`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd(t, e, "", "mv", "Shop/Orders/Get order", `Shop/a\/b`); err == nil || !strings.Contains(err.Error(), "already") {
+		t.Errorf("mv onto a name that is there: %v", err)
+	}
+}
+
+func TestRemove(t *testing.T) {
+	_, e, out := shop(t)
+	if err := cmd(t, e, "", "rm", "Shop/Orders"); err == nil || !strings.Contains(err.Error(), "isn't empty") {
+		t.Errorf("rm of a folder with a request in it: %v", err)
+	}
+	if err := cmd(t, e, "", "rm", "Shop"); err == nil {
+		t.Error("rm of a collection worked")
+	}
+	if err := cmd(t, e, "", "rm", "--since", "2000-01-01T00:00:00Z", "Shop/Orders/Get order"); err == nil || !strings.Contains(err.Error(), "not deleted") {
+		t.Errorf("rm over a newer version: %v", err)
+	}
+	out.Reset()
+	if err := cmd(t, e, "", "rm", "Shop/Orders/Get order"); err != nil || !strings.HasPrefix(out.String(), "deleted Get order\t") {
+		t.Fatalf("rm a request: %v, %q", err, out)
+	}
+	if err := cmd(t, e, "", "cat", "Shop/Orders/Get order"); err == nil {
+		t.Error("the request is still there")
+	}
+	out.Reset()
+	if err := cmd(t, e, "", "rm", "Shop/Orders"); err != nil || !strings.HasPrefix(out.String(), "deleted Orders/\t") {
+		t.Fatalf("rm an empty folder: %v, %q", err, out)
+	}
+	out.Reset()
+	if err := cmd(t, e, "", "ls", "Shop"); err != nil || strings.Contains(out.String(), "Orders/") {
+		t.Errorf("Orders is still there: %v\n%s", err, out)
+	}
+}

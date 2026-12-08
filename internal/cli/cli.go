@@ -37,6 +37,13 @@ const Usage = `Commands (for scripts; each prints plain text and exits):
   posthero mkdir PATH            make the folder PATH
   posthero rename PATH NAME      rename the request, folder or collection
                                  PATH to NAME; --since TIME as for save
+  posthero mv PATH FOLDER        move the request or folder PATH into
+                                 FOLDER (a folder or a collection's top),
+                                 at its end, or --before NAME / --after
+                                 NAME, an item there of the same kind;
+                                 --since TIME as for save
+  posthero rm PATH               delete the request PATH, or the empty
+                                 folder PATH; --since TIME as for save
   posthero send PATH [FILE]      send the request PATH as posthero does
                                  (scripts, logins, variables); with FILE
                                  (or -), send that text instead. -e ENV
@@ -87,6 +94,8 @@ var commands = map[string]func(ctx context.Context, e *Env, args []string) error
 	"save":       save,
 	"mkdir":      mkdir,
 	"rename":     rename,
+	"mv":         mv,
+	"rm":         rm,
 	"send":       sendRequest,
 	"env":        env,
 }
@@ -409,6 +418,172 @@ func rename(ctx context.Context, e *Env, args []string) error {
 	return nil
 }
 
+// mv moves a request or folder into a folder or a collection's top: at
+// the end, or before or after an item there with --before or --after, which
+// in Postman has to be of the same kind (a request next to a request, a
+// folder next to a folder). Like add and rename, it refuses a name that is
+// there already; like save, --since refuses when someone changed it in
+// Postman after that time.
+func mv(ctx context.Context, e *Env, args []string) error {
+	var before, after, since string
+	args, err := e.flags("mv", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&before, "before", "", "")
+		fs.StringVar(&after, "after", "", "")
+		fs.StringVar(&since, "since", "", "")
+	})
+	if err != nil {
+		return err
+	}
+	if len(args) != 2 {
+		return errors.New("mv: give the path, and the folder (or collection) to move it to")
+	}
+	if before != "" && after != "" {
+		return errors.New("mv: give --before or --after, not both")
+	}
+	ws, err := e.writable(ctx)
+	if err != nil {
+		return err
+	}
+	f, err := e.find(ctx, ws, args[0])
+	if err != nil {
+		return err
+	}
+	if f.item == nil {
+		return fmt.Errorf("mv: %s is a collection; give a request or folder", args[0])
+	}
+	to, err := e.find(ctx, ws, args[1])
+	if err != nil {
+		return err
+	}
+	if to.item != nil && !to.item.Folder {
+		return fmt.Errorf("mv: %s is a request, not a folder", to.item.Name)
+	}
+	it := f.item
+	if it.Folder && to.col.Info.UID == f.col.Info.UID {
+		for _, p := range append(slices.Clone(to.parents), to.item) {
+			if p != nil && p.ID == it.ID {
+				return fmt.Errorf("mv: %s/ can't go inside itself", it.Name)
+			}
+		}
+	}
+	where := to.col.Info.Name
+	if to.item != nil {
+		where = to.item.Name
+	}
+	siblings := *to.col.Container(to.item)
+	for _, s := range siblings {
+		if s.ID != it.ID && s.Name == it.Name {
+			return fmt.Errorf("mv: %s is there already (%s)", it.Name, s.ID)
+		}
+	}
+	place := postman.Place{Collection: to.col.Info.UID, Position: "end"}
+	if to.item != nil {
+		place.Folder = to.uid(to.item)
+	}
+	if next := before + after; next != "" {
+		n, err := pick(siblings, next, where, func(x *postman.Item) (string, []string) { return x.Name, []string{x.ID, x.UID} })
+		if err != nil {
+			return err
+		}
+		if n.ID == it.ID {
+			return fmt.Errorf("mv: %s can't go next to itself", it.Name)
+		}
+		if n.Folder != it.Folder {
+			return fmt.Errorf("mv: %s isn't of the same kind: a request goes before or after a request, a folder before or after a folder", n.Name)
+		}
+		place.Position, place.Next, place.NextFolder = "after", to.uid(n), n.Folder
+		if before != "" {
+			place.Position = "before"
+		}
+	}
+	if err := e.unchangedSince(ctx, f, "moved", since); err != nil {
+		return err
+	}
+	if _, err := e.API.Transfer(ctx, it.Folder, []string{f.uid(it)}, place, false); err != nil {
+		return err
+	}
+	name := it.Name
+	if it.Folder {
+		name += "/"
+	}
+	fmt.Fprintf(e.Out, "moved %s to %s\t%s\n", name, args[1], it.ID)
+	return nil
+}
+
+// rm deletes a request, or a folder with nothing in it: a folder's requests
+// are deleted one by one first, so a script never takes a whole folder by
+// accident. --since refuses when someone changed it in Postman after that
+// time, as for save.
+func rm(ctx context.Context, e *Env, args []string) error {
+	since := ""
+	args, err := e.flags("rm", args, func(fs *flag.FlagSet) { fs.StringVar(&since, "since", "", "") })
+	if err != nil {
+		return err
+	}
+	if len(args) != 1 {
+		return errors.New("rm: give the path of the request or empty folder")
+	}
+	ws, err := e.writable(ctx)
+	if err != nil {
+		return err
+	}
+	f, err := e.find(ctx, ws, args[0])
+	if err != nil {
+		return err
+	}
+	it := f.item
+	if it == nil {
+		return fmt.Errorf("rm: %s is a collection; rm deletes a request or an empty folder", args[0])
+	}
+	if it.Folder && len(it.Item) > 0 {
+		return fmt.Errorf("rm: %s/ isn't empty (%d items); delete what is in it first", it.Name, len(it.Item))
+	}
+	if err := e.unchangedSince(ctx, f, "deleted", since); err != nil {
+		return err
+	}
+	uid, ref := f.col.Info.UID, postman.Ref(it.ID, it.UID)
+	if it.Folder {
+		if err := e.API.DeleteFolder(ctx, uid, ref); err != nil {
+			return err
+		}
+		fmt.Fprintf(e.Out, "deleted %s/\t%s\n", it.Name, it.ID)
+		return nil
+	}
+	if err := e.API.DeleteRequest(ctx, uid, ref); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Out, "deleted %s\t%s\n", it.Name, it.ID)
+	return nil
+}
+
+// unchangedSince refuses (saying it was not done, as what) when the request
+// or folder found changed in Postman after since; an empty since lets
+// anything through.
+func (e *Env) unchangedSince(ctx context.Context, f found, done, since string) error {
+	it := f.item
+	if since == "" {
+		return nil
+	}
+	if it.Folder {
+		if it.UpdatedAt > since {
+			return fmt.Errorf("not %s: %s changed in Postman at %s, after %s", done, it.Name, it.UpdatedAt, since)
+		}
+		return nil
+	}
+	conflict, err := store.CheckRequest(ctx, e.API, f.col.Info.UID, postman.Ref(it.ID, it.UID), since)
+	if err != nil {
+		return err
+	}
+	if conflict != nil {
+		by := ""
+		if conflict.By != "" {
+			by = " by user " + conflict.By
+		}
+		return fmt.Errorf("not %s: %s changed in Postman at %s%s, after %s", done, it.Name, conflict.At, by, since)
+	}
+	return nil
+}
+
 // renameCollection renames the collection found, unless another collection
 // in the workspace is called that already.
 func renameCollection(ctx context.Context, e *Env, ws postman.Workspace, f found, name, since string) error {
@@ -497,6 +672,19 @@ type found struct {
 	col     *postman.Collection
 	item    *postman.Item
 	parents []*postman.Item
+}
+
+// uid is how a transfer names an item of the collection found: its uid, or
+// the collection owner's id, a dash and its id when Postman sent no uid.
+func (f found) uid(it *postman.Item) string {
+	if it.UID != "" {
+		return it.UID
+	}
+	owner, _ := postman.SplitUID(f.col.Info.UID)
+	if owner == "" {
+		owner = f.sum.Owner
+	}
+	return owner + "-" + it.ID
 }
 
 // parentRef names the folder found (or none: the collection's top) to the
